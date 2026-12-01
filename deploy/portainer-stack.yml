@@ -69,6 +69,17 @@ services:
           - node.labels.app.pymon == 1
       restart_policy:
         condition: any
+      # Speicher-Limit gegen einen Runaway: am 30.11./01.12.2026 wuchs der
+      # Prozess bis 8,4 GB und riss die 12-GB-Node in den Kernel-OOM (72 min
+      # Ingest-Ausfall fuer alle Agenten). Ohne Limit meldet Docker dem Prozess
+      # das Node-RAM als Maximum; mit Limit trifft der OOM-Killer nur diesen
+      # Container, den restart_policy: any sofort neu startet. Normalbedarf ist
+      # ~150 MB; 1 g laesst ~6x Kopfraum und stoppt einen Runaway dennoch frueh.
+      resources:
+        limits:
+          memory: 1g
+        reservations:
+          memory: 512m
 
 volumes:
   pymon-db-data:
