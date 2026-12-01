@@ -51,6 +51,15 @@ class Rule:
     auto_close: bool = False
     threshold_min: float | str | None = None
     threshold_max: float | str | None = None
+    # Optional guard for auto_close on metrics that simply stop being emitted
+    # when their subject disappears (a container removed after a CI run, a
+    # deleted swarm service). While a metric keeps arriving, auto_close works;
+    # once the entity is gone no sample arrives, evaluate_single_rule is never
+    # called again and the open alarm would stick forever. Set this to the
+    # number of seconds a metric may be missing before the monitor closes the
+    # rule's open alarms with ack_method=auto_close. None = disabled, so only
+    # rules that opt in are affected.
+    auto_close_stale_seconds: float | None = None
 
 
 def _safe_float(val) -> float | str:
@@ -67,6 +76,22 @@ def _safe_range_threshold(val) -> float | str | None:
     if val is None or val == "":
         return None
     return _safe_float(val)
+
+
+def _safe_optional_seconds(val) -> float | None:
+    """Return a positive number of seconds, or None to disable the feature.
+
+    Used for optional auto-close guards that must stay inert (None) unless a
+    positive value is configured explicitly, so existing rules keep their
+    behaviour unchanged.
+    """
+    if val is None or val == "":
+        return None
+    try:
+        seconds = float(val)
+    except (ValueError, TypeError):
+        return None
+    return seconds if seconds > 0 else None
 
 
 @timed_cache(ttl_seconds=5)
@@ -100,6 +125,9 @@ def load_rules(path: str = "") -> list[Rule]:
                 auto_close=r.get("auto_close", False),
                 threshold_min=_safe_range_threshold(r.get("threshold_min")),
                 threshold_max=_safe_range_threshold(r.get("threshold_max")),
+                auto_close_stale_seconds=_safe_optional_seconds(
+                    r.get("auto_close_stale_seconds")
+                ),
             )
         )
     return rules

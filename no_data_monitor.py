@@ -1,4 +1,15 @@
-"""Background evaluation for rules that detect missing metric data."""
+"""Background evaluation for rules that detect missing metric data.
+
+Two passes share the monitor thread:
+
+* no-data rules fire when a metric stops arriving (condition ``no_data``).
+* rules with ``auto_close`` and an explicit ``auto_close_stale_seconds`` get
+  their open alarms closed once their metric has been missing that long — the
+  hatch for subjects that vanish for good (a CI container removed after the
+  run, a deleted swarm service). Those never emit again, so the in-payload
+  auto_close of ``evaluate_single_rule`` can never run and the alarm would
+  otherwise stick until someone acks it by hand.
+"""
 
 import logging
 import threading
@@ -7,9 +18,10 @@ from datetime import UTC, datetime
 from sqlalchemy import func
 
 from core import DB_WRITE_LOCK, SessionLocal
-from db_models import MetricLastSeen, Metrics
+from db_models import Alarm, MetricLastSeen, Metrics
 from rules import (
     PostCommitAction,
+    Rule,
     _ack_open_alarms,
     _maybe_create_alarm,
     _resolve_threshold,
@@ -196,12 +208,117 @@ def check_no_data_once() -> None:
             logger.error("No-data post-commit action failed", exc_info=True)
 
 
+def _collect_stale_alarm_candidates(session, checked_at: datetime) -> list[dict]:
+    """Read-only pass: open alarms of opted-in rules whose metric went silent.
+
+    Only rules that explicitly set ``auto_close`` *and* a positive
+    ``auto_close_stale_seconds`` are considered — a metric stopping is normal
+    for sparse plugins (``cert_valid`` daily, ``github`` every 15 min, cron
+    ``:exitcode`` between runs) and must not close alarms on its own.
+
+    no-data rules are excluded on purpose: for them a missing sample *is* the
+    alarm, so closing on staleness would immediately undo the alarm it just
+    raised.
+    """
+    opted_in: dict[str, tuple[Rule, float]] = {}
+    for rule in load_rules():
+        if not rule.enabled or not rule.auto_close:
+            continue
+        if rule.condition == "no_data":
+            continue
+        seconds = rule.auto_close_stale_seconds
+        if not seconds or seconds <= 0:
+            continue
+        opted_in[rule.id] = (rule, float(seconds))
+    if not opted_in:
+        return []
+
+    candidates: list[dict] = []
+    open_alarms = (
+        session.query(Alarm).filter(Alarm.acknowledged == False).all()  # noqa: E712
+    )
+    for alarm in open_alarms:
+        entry = opted_in.get(alarm.rule_id)
+        if entry is None:
+            continue
+        rule, threshold_seconds = entry
+        last_seen = (
+            session.query(MetricLastSeen.last_received_at)
+            .filter(
+                MetricLastSeen.agentid == alarm.agentid,
+                MetricLastSeen.pluginid == alarm.pluginid,
+                MetricLastSeen.metric == alarm.metric,
+            )
+            .scalar()
+        )
+        if last_seen is None:
+            # Never tracked (legacy row): leave it alone rather than guess.
+            continue
+        if last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=UTC)
+        elapsed_seconds = max(0.0, (checked_at - last_seen).total_seconds())
+        if elapsed_seconds >= threshold_seconds:
+            candidates.append(
+                {
+                    "rule": rule,
+                    "agentid": alarm.agentid,
+                    "pluginid": alarm.pluginid,
+                    "metric": alarm.metric,
+                    "elapsed_seconds": elapsed_seconds,
+                }
+            )
+    return candidates
+
+
+def _apply_stale_alarm_candidates(session, candidates: list[dict]) -> None:
+    """Write pass: close the open alarms whose metric stopped being reported."""
+    for candidate in candidates:
+        logger.info(
+            "auto-closing stale alarm: agent=%s plugin=%s metric=%s (missing %.0fs)",
+            candidate["agentid"],
+            candidate["pluginid"],
+            candidate["metric"],
+            candidate["elapsed_seconds"],
+        )
+        _ack_open_alarms(
+            session,
+            candidate["agentid"],
+            candidate["rule"],
+            candidate["metric"],
+            candidate["pluginid"],
+        )
+
+
+def check_stale_alarms_once() -> None:
+    """Run one stale-autoclose pass for opted-in rules."""
+    session = SessionLocal()
+    try:
+        # The scan over alarms/_metric_last_seen stays outside DB_WRITE_LOCK;
+        # only the ack writes and the commit are serialized with the ingest.
+        candidates = _collect_stale_alarm_candidates(session, datetime.now(UTC))
+        if not candidates:
+            return
+        with DB_WRITE_LOCK:
+            _apply_stale_alarm_candidates(session, candidates)
+            session.commit()
+    except Exception:
+        with DB_WRITE_LOCK:
+            session.rollback()
+        logger.error("Stale alarm auto-close evaluation failed", exc_info=True)
+    finally:
+        session.close()
+
+
 def _monitor_loop() -> None:
     while True:
         try:
             check_no_data_once()
         except Exception:
             logger.error("No-data monitor iteration failed", exc_info=True)
+        try:
+            check_stale_alarms_once()
+        except Exception:
+            logger.error("Stale alarm monitor iteration failed", exc_info=True)
         threading.Event().wait(CHECK_INTERVAL_SECONDS)
 
 

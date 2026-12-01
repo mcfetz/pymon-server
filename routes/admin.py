@@ -734,6 +734,7 @@ RULE_SCHEMA = {
         {"key": "severity", "label": "Severity", "type": "select", "options": ["warning", "critical"], "default": "warning", "required": True},
         {"key": "fire", "label": "Fire mode", "type": "select", "options": ["single", "multi", "replace"], "default": "single", "required": True},
         {"key": "auto_close", "label": "Auto-close open alarms when rule recovers", "type": "boolean", "default": False},
+        {"key": "auto_close_stale_seconds", "label": "Auto-close after N seconds without samples", "type": "number", "optional": True, "description": "Only with auto_close. Closes open alarms of this rule once its metric has not been reported for N seconds (e.g. a CI container that is removed after the run, a deleted service). Never applies to no_data rules. Empty = disabled."},
         {"key": "notifications", "label": "Notifications", "type": "array:string", "default": []},
         {"key": "executors", "label": "Executors", "type": "array:string", "default": []},
         {"key": "agents_mode", "label": "Mode", "type": "select", "options": ["exclude", "include"], "default": "exclude"},
