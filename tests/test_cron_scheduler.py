@@ -239,6 +239,29 @@ def test_a_pre_change_record_without_a_timestamp_is_caught_up():
     assert len(due) == 1, due
 
 
+def test_a_multi_agent_pre_change_record_blocks_no_agent():
+    # last_due_at ist pro Task, nicht pro Agent: fuer einen Task mit mehreren
+    # Agents taugt es nicht als "schon gelaufen"-Marker.
+    _setup(
+        _task(
+            "tdockerhygiene",
+            schedule="30 4 * * *",
+            agents=["a43eue5p", "ak9paszk"],
+            last_due_at=_at(hour=4, minute=30, second=20).isoformat(),
+        )
+    )
+
+    due = cron_scheduler.due_tasks_for_agent("ak9paszk", now=_at(hour=4, minute=52))
+
+    assert len(due) == 1, due
+
+
+def test_admin_and_scheduler_share_one_config_lock():
+    import routes.admin as admin_routes
+
+    assert admin_routes._cron_tasks_lock is cron_scheduler.task_config_lock()
+
+
 def test_an_admin_edit_keeps_the_runtime_markers():
     _setup(_task())
     assert len(cron_scheduler.due_tasks_for_agent(AGENT, now=_at(second=10))) == 1

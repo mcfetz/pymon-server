@@ -17,6 +17,7 @@ from sqlalchemy import func
 
 from auth import require_admin, require_agent_apikey, require_frontend_user
 from audit import audit_config, record_audit
+import cron_scheduler
 from core import app, logger, SessionLocal, DB_WRITE_LOCK
 from config import CONF_DIR, PLUGINS_DIR, DB_PATH, IS_POSTGRES
 from db_models import Alarm, MetricLastSeen, MetricNote, Metrics
@@ -1709,7 +1710,10 @@ def admin_delete_dashboard(dash_id: str):
 # ── Cron Tasks CRUD ──
 
 CRON_TASKS_JSON = os.path.join(CONF_DIR, "cron_tasks.json")
-_cron_tasks_lock = threading.Lock()
+# cron_scheduler.py writes the same file (it marks served slots), so both
+# sides share one lock — two locks would let a save and a serve overwrite
+# each other.
+_cron_tasks_lock = cron_scheduler.task_config_lock()
 _TASK_ID_RE = re.compile(r"^t[a-zA-Z0-9_-]{0,63}$")
 
 
@@ -1740,14 +1744,12 @@ def admin_list_cron_tasks():
 @require_agent_apikey
 @require_admin
 def admin_save_cron_task(task_id: str):
-    from cron_scheduler import parse_schedule
-
     data = request.get_json(silent=True) or {}
     if not _TASK_ID_RE.match(task_id):
         return jsonify({"error": "task id must start with 't' followed by letters, digits, _ or -"}), 400
 
     schedule = str(data.get("schedule", "")).strip()
-    if parse_schedule(schedule) is None:
+    if cron_scheduler.parse_schedule(schedule) is None:
         return jsonify({"error": "schedule must be 5 cron fields: minute hour dom month dow"}), 400
 
     executor_id = str(data.get("executor_id", "")).strip()
