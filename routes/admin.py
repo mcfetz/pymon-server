@@ -1778,6 +1778,13 @@ def admin_save_cron_task(task_id: str):
     with _cron_tasks_lock:
         tasks = _load_cron_tasks()
         before = tasks.get(task_id)
+        # Runtime bookkeeping belongs to the scheduler, not to this form:
+        # dropping it here would let a slot that was already served run
+        # again (duplicate run inside the catch-up window).
+        if isinstance(before, dict):
+            for carried in ("last_due_at", "last_served"):
+                if carried in before:
+                    task[carried] = before[carried]
         tasks[task_id] = task
         _save_cron_tasks(tasks)
     audit_config(

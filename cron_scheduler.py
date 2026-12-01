@@ -4,6 +4,12 @@ The server evaluates the 5-field cron schedules on its local time and
 marks tasks as due for the current minute. Agents poll GET /cron/due and
 execute the referenced agent-side executor themselves.
 
+A task is not lost when the agent misses its exact minute: it stays due
+for CATCH_UP_WINDOW_MINUTES after the scheduled time and the missed slot
+is caught up on the next poll (at most once per slot and agent). Slots
+older than the window are dropped, so a long agent outage does not replay
+yesterday's runs.
+
 No third-party cron library is used; schedules support the common
 5-field syntax: minutes hours day-of-month month day-of-week with
 '*', '*/n', 'a-b', 'a,c' and single values.
@@ -14,13 +20,20 @@ import os
 import tempfile
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from config import CONF_DIR, LOCAL_TZ
 from core import logger
 
 CRON_JSON = os.path.join(CONF_DIR, "cron_tasks.json")
 TICK_INTERVAL_SECONDS = 15
+# A missed agent poll must not cost the whole run: on 2026-11-21 the daily
+# borg backup (tborgbackup, "30 5 * * *") was swallowed because no single
+# /cron/due request landed inside the 05:30 UTC minute — the task was never
+# marked due, so there was no exit code and no alarm, just one night without
+# a snapshot. A task therefore stays due for this many minutes after its
+# scheduled minute and the missed slot is caught up on the next poll.
+CATCH_UP_WINDOW_MINUTES = 120
 FIVE_FIELDS_MAX = [
     (0, 59),    # minute
     (0, 23),    # hour
@@ -30,7 +43,7 @@ FIVE_FIELDS_MAX = [
 ]
 
 _lock = threading.Lock()
-# key (task_id, "YYYY-MM-DD HH:MM|agentid") -> monotonic timestamp of first serve
+# key (task_id, "YYYY-MM-DD HH:MM|agentid") -> epoch timestamp of the serve
 _fired: dict[tuple[str, str], float] = {}
 
 
@@ -111,6 +124,26 @@ def schedule_matches(parsed: list[set[int]], now: datetime) -> bool:
     return now.weekday() in parsed[4]
 
 
+def latest_slot(
+    parsed: list[set[int]],
+    now: datetime,
+    window_minutes: int = CATCH_UP_WINDOW_MINUTES,
+) -> datetime | None:
+    """Newest scheduled minute at or before ``now``, minute precision.
+
+    Only slots inside the catch-up window count: once the newest matching
+    minute is older than ``window_minutes`` the task is not due any more
+    (no stale catch-up after a long agent outage). Returns None when no
+    slot falls inside the window.
+    """
+    slot = now.replace(second=0, microsecond=0)
+    for _ in range(window_minutes + 1):
+        if schedule_matches(parsed, slot):
+            return slot
+        slot -= timedelta(minutes=1)
+    return None
+
+
 # ── Config I/O ──
 
 def _load_tasks() -> dict:
@@ -150,6 +183,32 @@ def load_executors() -> dict:
         return {}
 
 
+def _slot_key_from_timestamp(value: object) -> str | None:
+    """Minute key ("YYYY-MM-DD HH:MM", local time) of a stored ISO timestamp."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value).astimezone(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
+
+
+def _served_slot(task: dict, agentid: str) -> str | None:
+    """Slot last served for this agent, or None if the slot is still open.
+
+    Tasks written before the catch-up window existed carry no ``last_served``
+    marker at all; ``last_due_at`` is the fallback for those, so a slot that
+    already ran before the upgrade is not repeated right after it.
+    """
+    served = task.get("last_served")
+    if isinstance(served, dict):
+        entry = served.get(agentid)
+        if isinstance(entry, dict) and isinstance(entry.get("slot"), str):
+            return entry["slot"]
+        return None
+    return _slot_key_from_timestamp(task.get("last_due_at"))
+
+
 def _task_allowed_for_agent(task: dict, agentid: str) -> bool:
     """Agent restriction semantics identical to rules.py._rule_applies_to_agent."""
     agents = task.get("agents") or []
@@ -179,21 +238,26 @@ def _resolve_executor(task: dict, executors: dict) -> dict | None:
     return executor
 
 
-def due_tasks_for_agent(agentid: str) -> list[dict]:
-    """Return due cron tasks for the given agent (enabled + allowed + not
-    already fired this minute + usable executor). Marks them served.
+def due_tasks_for_agent(agentid: str, now: datetime | None = None) -> list[dict]:
+    """Return due cron tasks for the given agent (enabled + allowed + slot not
+    served yet for this agent + usable executor). Marks them served.
+
+    Due means: the newest scheduled slot inside CATCH_UP_WINDOW_MINUTES has
+    not been served yet for this agent. That covers the normal case (the
+    agent polls inside its minute) and the catch-up case (it missed the
+    minute and polls later) — each slot runs at most once per agent.
 
     Schedules are interpreted in the configured LOCAL_TZ so a 04:00 cron
     entry always runs at 04:00 local time, regardless of the container's
-    UTC bias.
+    UTC bias. ``now`` is injectable for tests.
     """
-    now = datetime.now(LOCAL_TZ)
-    minute_key = now.strftime("%Y-%m-%d %H:%M")
+    now = now if now is not None else datetime.now(LOCAL_TZ)
 
     with _lock:
         tasks = _load_tasks()
         executors = load_executors()
         result = []
+        tasks_changed = False
         for task_id, task in tasks.items():
             if task.get("id") != task_id:
                 task["id"] = task_id
@@ -201,37 +265,57 @@ def due_tasks_for_agent(agentid: str) -> list[dict]:
                 continue
             if not _task_allowed_for_agent(task, agentid):
                 continue
-            key = (task_id, f"{minute_key}|{agentid}")
-            if key in _fired:
-                continue
             parsed = parse_schedule(task.get("schedule", ""))
-            if parsed is None or not schedule_matches(parsed, now):
+            if parsed is None:
+                continue
+            slot = latest_slot(parsed, now)
+            if slot is None:
+                continue
+            slot_key = slot.strftime("%Y-%m-%d %H:%M")
+            if (task_id, f"{slot_key}|{agentid}") in _fired:
+                continue
+            # A slot that was already served for this agent must not run a
+            # second time. The marker lives in the task config, so a server
+            # restart inside the catch-up window does not replay it.
+            previous_slot = _served_slot(task, agentid)
+            if previous_slot is not None and previous_slot >= slot_key:
                 continue
             executor = _resolve_executor(task, executors)
             if executor is None:
                 continue
             timeout = executor.get("timeout")
+            late_by = int((now - slot).total_seconds())
             result.append({
                 "task_id": task_id,
                 "title": task.get("title", task_id),
                 "command": executor["command"],
                 "timeout": int(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else 60,
+                "due_at": slot.isoformat(),
+                "late_by_seconds": max(0, late_by),
             })
-            _fired[key] = now.timestamp()
+            _fired[(task_id, f"{slot_key}|{agentid}")] = now.timestamp()
+            served = task.get("last_served")
+            if not isinstance(served, dict):
+                served = {}
+            served[agentid] = {"slot": slot_key, "at": now.isoformat()}
+            task["last_served"] = served
+            task["last_due_at"] = now.isoformat()
+            tasks_changed = True
+            if late_by > 60:
+                logger.warning(
+                    "Cron task '%s' for agent %s missed slot %s by %ss — caught up late",
+                    task_id,
+                    agentid,
+                    slot_key,
+                    late_by,
+                )
 
         # Keep the marker map bounded.
         if len(_fired) > 5000:
             _fired.clear()
 
-        if result:
-            tasks_changed = False
-            for item in result:
-                task = tasks.get(item["task_id"])
-                if task is not None and task.get("last_due_at") != now.isoformat():
-                    task["last_due_at"] = now.isoformat()
-                    tasks_changed = True
-            if tasks_changed:
-                _save_tasks(tasks)
+        if tasks_changed:
+            _save_tasks(tasks)
 
     return result
 
@@ -241,9 +325,10 @@ def due_tasks_for_agent(agentid: str) -> list[dict]:
 def _loop() -> None:
     while True:
         try:
-            # Forget fired markers older than two hours so a task that was
-            # due before a restart fires again, but never twice per minute.
-            cutoff = time.time() - 2 * 3600
+            # Drop in-process markers once their slot has left the catch-up
+            # window (plus an hour of slack) — the persisted last_served
+            # marker keeps a slot from running twice in the meantime.
+            cutoff = time.time() - (CATCH_UP_WINDOW_MINUTES * 60 + 3600)
             stale = [k for k, ts in _fired.items() if ts < cutoff]
             if stale:
                 with _lock:
