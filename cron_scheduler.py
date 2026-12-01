@@ -43,6 +43,18 @@ FIVE_FIELDS_MAX = [
 ]
 
 _lock = threading.Lock()
+
+
+def task_config_lock() -> threading.Lock:
+    """Lock guarding every read-modify-write of ``cron_tasks.json``.
+
+    The admin routes write the same file (task CRUD); they take this lock
+    instead of their own, otherwise a save and a serve overwrite each other
+    and a served slot could be forgotten.
+    """
+    return _lock
+
+
 # key (task_id, "YYYY-MM-DD HH:MM|agentid") -> epoch timestamp of the serve
 _fired: dict[tuple[str, str], float] = {}
 
@@ -188,9 +200,10 @@ def _slot_key_from_timestamp(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(value).astimezone(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+        local = datetime.fromisoformat(value).astimezone(LOCAL_TZ)
     except ValueError:
         return None
+    return local.strftime("%Y-%m-%d %H:%M")
 
 
 def _served_slot(task: dict, agentid: str) -> str | None:
@@ -198,7 +211,9 @@ def _served_slot(task: dict, agentid: str) -> str | None:
 
     Tasks written before the catch-up window existed carry no ``last_served``
     marker at all; ``last_due_at`` is the fallback for those, so a slot that
-    already ran before the upgrade is not repeated right after it.
+    already ran before the upgrade is not repeated right after it. That
+    fallback is only usable for a task with exactly one agent — ``last_due_at``
+    is a single value per task, not per agent.
     """
     served = task.get("last_served")
     if isinstance(served, dict):
@@ -206,7 +221,10 @@ def _served_slot(task: dict, agentid: str) -> str | None:
         if isinstance(entry, dict) and isinstance(entry.get("slot"), str):
             return entry["slot"]
         return None
-    return _slot_key_from_timestamp(task.get("last_due_at"))
+    agents = task.get("agents") or []
+    if task.get("agents_mode") == "include" and agents == [agentid]:
+        return _slot_key_from_timestamp(task.get("last_due_at"))
+    return None
 
 
 def _task_allowed_for_agent(task: dict, agentid: str) -> bool:
