@@ -1,11 +1,16 @@
 from core import DB_WRITE_LOCK, app, logger, SessionLocal
 from flask import request, jsonify
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from dateutil import parser as dateutil_parser
 from auth import require_agent_apikey
 from db_models import Metrics, Alarm
-from functions import list_metric_names, touch_metric_last_seen
-from config import CONF_DIR, PLUGINS_DIR
+from functions import get_value_from_row, list_metric_names, touch_metric_last_seen
+from config import (
+    CONF_DIR,
+    MAX_METRIC_ROWS,
+    METRIC_HISTORY_DEFAULT_WINDOW_DAYS,
+    PLUGINS_DIR,
+)
 import base64
 import hashlib
 import json
@@ -277,8 +282,15 @@ def list_agent_plugin_metrics(agentname: str, pluginname: str):
 @require_agent_apikey
 def list_agent_plugin_metric_data(agentname: str, pluginname: str, metricname: str):
     """
-    List all metric data points for the given agent, plugin and metric.
+    List metric data points for the given agent, plugin and metric.
     Supports optional 'from' and 'to' query parameters to filter by timestamp.
+
+    Without 'from' and 'to' the answer is limited to the recent history
+    (METRIC_HISTORY_DEFAULT_WINDOW_DAYS) and to at most MAX_METRIC_ROWS rows:
+    the endpoint used to return the complete history of the metric, which is
+    up to several million rows for one agent/plugin/metric pair. When the row
+    cap bites, the response carries X-Truncated: true and holds the newest
+    rows.
     """
     try:
         # metricname is expected to be base64-encoded UTF-8
@@ -297,10 +309,28 @@ def list_agent_plugin_metric_data(agentname: str, pluginname: str, metricname: s
         logger.warning("Invalid timestamp in query params: %s", e)
         return jsonify({"error": "Invalid 'from' or 'to' timestamp format"}), 400
 
+    # pymon-cli asks without from/to for its "All time" filter. Bound that to
+    # the default window instead of the whole retention; the stored timestamps
+    # are naive UTC, so compare against naive UTC as well.
+    if ts_from is None and ts_to is None and METRIC_HISTORY_DEFAULT_WINDOW_DAYS > 0:
+        ts_from = datetime.now(UTC).replace(tzinfo=None) - timedelta(
+            days=METRIC_HISTORY_DEFAULT_WINDOW_DAYS
+        )
+
     session = SessionLocal()
     try:
+        # Columns instead of ORM entities: the outer join repeats a row per
+        # alarm, and the cap bounds the materialised rows either way.
         query = (
-            session.query(Metrics, Alarm)
+            session.query(
+                Metrics.timestamp,
+                Metrics.value_float,
+                Metrics.value_int,
+                Metrics.value_str,
+                Alarm.id.label("alarm_id"),
+                Alarm.acknowledged.label("alarm_acknowledged"),
+            )
+            .select_from(Metrics)
             .outerjoin(Alarm, Metrics.id == Alarm.metrics_id)
             .filter(
                 Metrics.agentid == agentname,
@@ -314,30 +344,37 @@ def list_agent_plugin_metric_data(agentname: str, pluginname: str, metricname: s
         if ts_to is not None:
             query = query.filter(Metrics.timestamp <= ts_to)
 
-        query = query.order_by(Metrics.timestamp.asc())
-        rows = query.all()
+        # Newest rows first, then reversed: an ascending, capped list would
+        # answer with the oldest points of the metric.
+        rows = (
+            query.order_by(Metrics.timestamp.desc(), Metrics.id.desc())
+            .limit(MAX_METRIC_ROWS + 1)
+            .all()
+        )
+        truncated = len(rows) > MAX_METRIC_ROWS
+        if truncated:
+            rows = rows[:MAX_METRIC_ROWS]
+        rows.reverse()
 
         result = []
-        for metric_row, alarm_row in rows:
-            if metric_row.value_float is not None:
-                value = metric_row.value_float
-            elif metric_row.value_int is not None:
-                value = metric_row.value_int
-            else:
-                value = metric_row.value_str
+        for row in rows:
+            value = get_value_from_row(row)
 
             data_point = {
-                "timestamp": metric_row.timestamp.isoformat(),
+                "timestamp": row.timestamp.isoformat(),
                 "value": value,
             }
 
-            if alarm_row:
-                data_point["alarm_id"] = alarm_row.id
-                data_point["acknowledged"] = alarm_row.acknowledged
+            if row.alarm_id is not None:
+                data_point["alarm_id"] = row.alarm_id
+                data_point["acknowledged"] = row.alarm_acknowledged
 
             result.append(data_point)
 
-        return jsonify(result), 200
+        resp = jsonify(result)
+        if truncated:
+            resp.headers["X-Truncated"] = "true"
+        return resp, 200
     except Exception as e:
         logger.error(
             "Error querying metric data for agent '%s', plugin '%s', metric '%s': %s",

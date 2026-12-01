@@ -10,6 +10,7 @@ In development (no env var set) DATA_DIR defaults to the server root so
 nothing changes for existing setups.
 """
 
+import math
 import os
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -53,3 +54,36 @@ try:
     LOCAL_TZ: object = ZoneInfo(os.environ.get("PYMON_TZ", "").strip()) if os.environ.get("PYMON_TZ", "").strip() else datetime.now().astimezone().tzinfo
 except Exception:
     LOCAL_TZ = datetime.now().astimezone().tzinfo
+
+
+# ── Caps for the history read endpoints ───────────────────────────────────
+def _env_number(name: str, default: float, allow_zero: bool = False) -> float:
+    """Read a non-negative number from the environment, default on junk."""
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value < 0 or (value == 0 and not allow_zero):
+        return default
+    return value
+
+
+# Hard row cap for every endpoint that reads stored metric history
+# (GET /metrics, /metrics/<agentid>, /metrics/<agentid>/<pluginid> and
+# /agents/<a>/plugins/<p>/metrics/<b64>). None of them has a client-side
+# limit, so a single request used to materialise the complete stored history:
+# 25.9 million rows / several GB of Python objects on 2026-12-01, which drove
+# the server container into the OOM killer and took the whole node with it.
+# When the cap bites, the endpoints answer with the newest rows and set
+# X-Truncated: true. Must stay positive - 0 (or junk) falls back to the
+# default instead of disabling the cap.
+MAX_METRIC_ROWS = int(_env_number("PYMON_MAX_METRIC_ROWS", 200_000))
+
+# Default time window in days for the per-metric history endpoint
+# (/agents/<a>/plugins/<p>/metrics/<b64>) when the client sends neither `from`
+# nor `to`. pymon-cli does exactly that for its "All time" filter. 0 disables
+# the window; an explicit from/to always wins.
+METRIC_HISTORY_DEFAULT_WINDOW_DAYS = _env_number(
+    "PYMON_METRIC_DEFAULT_WINDOW_DAYS", 7.0, allow_zero=True
+)
