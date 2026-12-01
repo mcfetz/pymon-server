@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Optional
@@ -380,7 +381,81 @@ def _run_agent_executors(response_data: object) -> None:
             logging.info("Executor '%s' finished", executor_id)
 
 
-def post_metrics(plugin: str, metrics_list: list[dict], timestamp: str, topology: Optional[dict] = None):
+POST_TIMEOUT = 15
+
+# A POST /metrics that never lands (server down, DNS outage, OOM) used to be
+# logged and dropped — a silent metric gap. Payloads that fail now go into a
+# bounded outbox and are replayed oldest-first once the server answers again.
+# Both bounds are deliberate: a long outage must not grow the agent's memory.
+POST_OUTBOX_MAX = 60
+POST_OUTBOX_FLUSH_MAX = 5
+
+# Consecutive failed POST attempts since the last success. Reported as the
+# `agent:post_fail_streak` metric, so a server outage becomes visible (and can
+# raise an alarm) the moment the agent reaches the server again — the server's
+# own no-data monitor cannot see it, because recovery refreshes every
+# last-received timestamp within seconds.
+_post_fail_streak = 0
+_post_outbox: deque = deque(maxlen=POST_OUTBOX_MAX)
+
+
+def _send_payload(payload: dict) -> tuple[bool, object]:
+    """POST one payload to the server. Returns (ok, parsed_body_or_None)."""
+    try:
+        resp = requests.post(
+            f"{args.server}/metrics",
+            json=payload,
+            headers=_build_headers(),
+            timeout=POST_TIMEOUT,
+        )
+    except Exception as e:
+        logging.warning("POST /metrics failed for '%s': %s", payload.get("pluginid"), e)
+        return False, None
+    if not resp.ok:
+        logging.warning(
+            "POST /metrics returned %s for '%s'",
+            resp.status_code,
+            payload.get("pluginid"),
+        )
+        return False, None
+    try:
+        return True, resp.json()
+    except ValueError as e:
+        logging.warning(
+            "POST /metrics returned invalid JSON for '%s': %s",
+            payload.get("pluginid"),
+            e,
+        )
+        return True, None
+
+
+def _flush_outbox() -> None:
+    """Replay buffered payloads oldest-first, stopping at the first failure.
+
+    Bounded per call so a slow-but-reachable server cannot stall the main loop
+    past the watchdog. Agent-side executors are deliberately *not* run for
+    replayed payloads: an old alarm action must not fire twice just because its
+    metrics arrived late.
+    """
+    attempts = 0
+    while _post_outbox and attempts < POST_OUTBOX_FLUSH_MAX:
+        attempts += 1
+        ok, _ = _send_payload(_post_outbox[0])
+        if not ok:
+            return
+        _post_outbox.popleft()
+
+
+def post_metrics(
+    plugin: str,
+    metrics_list: list[dict],
+    timestamp: str,
+    topology: Optional[dict] = None,
+):
+    global _post_fail_streak
+    # Capture the streak before this attempt: the first payload that lands after
+    # an outage therefore reports how many POSTs were lost in a row.
+    metrics_list.append({"agent:post_fail_streak": _post_fail_streak})
     payload = {
         "pluginid": plugin,
         "agentid": args.agentid,
@@ -391,24 +466,19 @@ def post_metrics(plugin: str, metrics_list: list[dict], timestamp: str, topology
     # edges this plugin currently knows, not a measurement.
     if topology:
         payload["topology"] = topology
-    try:
-        resp = requests.post(
-            f"{args.server}/metrics",
-            json=payload,
-            headers=_build_headers(),
-            timeout=15,
-        )
-        if not resp.ok:
-            logging.warning("POST /metrics returned %s for '%s'", resp.status_code, plugin)
-        else:
-            try:
-                response_data = resp.json()
-            except ValueError as e:
-                logging.warning("POST /metrics returned invalid JSON for '%s': %s", plugin, e)
-                return
-            _run_agent_executors(response_data)
-    except Exception as e:
-        logging.error("Error posting metrics for '%s': %s", plugin, e)
+
+    # Heal earlier gaps first, so a finished outage does not leave the buffered
+    # payloads sitting behind the fresh one forever.
+    if _post_outbox:
+        _flush_outbox()
+
+    ok, response_data = _send_payload(payload)
+    if ok:
+        _post_fail_streak = 0
+        _run_agent_executors(response_data)
+    else:
+        _post_fail_streak += 1
+        _post_outbox.append(payload)
 
 
 CRON_POLL_INTERVAL = 30
