@@ -16,8 +16,10 @@ def cron_due():
     List cron tasks that are due for the requesting agent right now.
 
     Each due task carries the shell command of its referenced agent-side
-    executor along with a per-task timeout. A task is served at most once
-    per minute per agent.
+    executor along with a per-task timeout, the scheduled slot it belongs to
+    (``due_at``) and how late this poll is (``late_by_seconds``). A slot is
+    served at most once per agent; a missed minute is caught up on a later
+    poll (see CATCH_UP_WINDOW_MINUTES in cron_scheduler).
     """
     agentid = request.agentid
     due = due_tasks_for_agent(agentid)
