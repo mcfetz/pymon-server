@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from flask import jsonify, request
 from sqlalchemy import and_
 
-from config import IS_POSTGRES
+from config import IS_POSTGRES, MAX_METRIC_ROWS
 from db_models import Alarm, MetricNote, Metrics
 from functions import (
     _parse_time_param,
@@ -149,8 +149,29 @@ def _query_metrics(
     time_from: datetime | None = None,
     time_to: datetime | None = None,
     search: str | None = None,
-) -> list[dict]:
-    q = session.query(Metrics)
+) -> tuple[list[dict], bool]:
+    """Query stored metrics, capped at ``MAX_METRIC_ROWS`` rows.
+
+    Returns ``(rows, truncated)``; ``truncated`` says whether the cap cut the
+    result off. The rows are the *newest* ones, still returned in ascending
+    timestamp order - a plain ascending LIMIT would answer with the oldest
+    history of the table, which no client wants.
+
+    Why the cap: these endpoints have no client-side limit and no default time
+    window, so a single request used to materialise the complete stored history
+    (25.9 million rows / several GB of Python objects on 2026-12-01) and drove
+    the container into the OOM killer. Columns instead of ORM entities keep the
+    peak flat as well.
+    """
+    q = session.query(
+        Metrics.agentid,
+        Metrics.pluginid,
+        Metrics.metric,
+        Metrics.timestamp,
+        Metrics.value_float,
+        Metrics.value_int,
+        Metrics.value_str,
+    )
 
     filters = []
     if agentid is not None:
@@ -168,11 +189,19 @@ def _query_metrics(
     if filters:
         q = q.filter(and_(*filters))
 
-    rows = q.order_by(Metrics.timestamp.asc()).all()
+    rows = (
+        q.order_by(Metrics.timestamp.desc(), Metrics.id.desc())
+        .limit(MAX_METRIC_ROWS + 1)
+        .all()
+    )
+    truncated = len(rows) > MAX_METRIC_ROWS
+    if truncated:
+        rows = rows[:MAX_METRIC_ROWS]
+    rows.reverse()
 
     result: list[dict] = []
     for row in rows:
-        # Wert aus value_float / value_int bestimmen
+        # Wert aus value_float / value_int / value_str bestimmen
         result.append(
             {
                 "agentid": row.agentid,
@@ -182,7 +211,15 @@ def _query_metrics(
                 "value": get_value_from_row(row),
             }
         )
-    return result
+    return result, truncated
+
+
+def _capped_response(data: list[dict], truncated: bool):
+    """JSON response for a capped metric list, flagged with X-Truncated."""
+    resp = jsonify(data)
+    if truncated:
+        resp.headers["X-Truncated"] = "true"
+    return resp, 200
 
 
 @app.route("/metrics", methods=["GET"])
@@ -216,7 +253,8 @@ def get_metrics_all():
         description: Case-insensitive substring filter on metric name
     responses:
       200:
-        description: List of metrics
+        description: List of metrics, newest MAX_METRIC_ROWS rows
+          (X-Truncated: true when the cap cut the result off)
         content:
           application/json:
             schema:
@@ -251,7 +289,7 @@ def get_metrics_all():
 
     session = SessionLocal()
     try:
-        data = _query_metrics(
+        data, truncated = _query_metrics(
             session,
             agentid=None,
             pluginid=None,
@@ -259,7 +297,7 @@ def get_metrics_all():
             time_to=time_to,
             search=search,
         )
-        return jsonify(data), 200
+        return _capped_response(data, truncated)
     finally:
         session.close()
 
@@ -321,7 +359,8 @@ def get_metrics_for_agent(agentid: str):
         description: Case-insensitive substring filter on metric name
     responses:
       200:
-        description: List of metrics for the agent
+        description: List of metrics for the agent, newest MAX_METRIC_ROWS rows
+          (X-Truncated: true when the cap cut the result off)
         content:
           application/json:
             schema:
@@ -355,7 +394,7 @@ def get_metrics_for_agent(agentid: str):
 
     session = SessionLocal()
     try:
-        data = _query_metrics(
+        data, truncated = _query_metrics(
             session,
             agentid=agentid,
             pluginid=None,
@@ -363,7 +402,7 @@ def get_metrics_for_agent(agentid: str):
             time_to=time_to,
             search=search,
         )
-        return jsonify(data), 200
+        return _capped_response(data, truncated)
     finally:
         session.close()
 
@@ -411,7 +450,8 @@ def get_metrics_for_agent_plugin(agentid: str, pluginid: str):
         description: Case-insensitive substring filter on metric name
     responses:
       200:
-        description: List of metrics for the agent and plugin
+        description: List of metrics for the agent and plugin, newest
+          MAX_METRIC_ROWS rows (X-Truncated: true when the cap cut the result off)
         content:
           application/json:
             schema:
@@ -445,7 +485,7 @@ def get_metrics_for_agent_plugin(agentid: str, pluginid: str):
 
     session = SessionLocal()
     try:
-        data = _query_metrics(
+        data, truncated = _query_metrics(
             session,
             agentid=agentid,
             pluginid=pluginid,
@@ -453,7 +493,7 @@ def get_metrics_for_agent_plugin(agentid: str, pluginid: str):
             time_to=time_to,
             search=search,
         )
-        return jsonify(data), 200
+        return _capped_response(data, truncated)
     finally:
         session.close()
 
