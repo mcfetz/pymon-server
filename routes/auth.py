@@ -191,7 +191,7 @@ def update_account():
     except UserNotFound:
         return jsonify({"error": "unauthorized"}), 401
     except UserError as exc:
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"error": exc.public_message}), 400
 
     record_audit(
         "user.account_update",

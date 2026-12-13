@@ -121,6 +121,30 @@ def test_admin_creates_user_and_user_can_log_in():
     assert hermes["display_name"] == "Hermes Agent"
 
 
+def test_validation_message_reaches_client_but_unexpected_errors_do_not():
+    """Die kontrollierte UserError-Meldung muss sichtbar bleiben (public_message),
+    ein unerwarteter Fehler darf dagegen keinen Exception-Text preisgeben."""
+    _reset_users()
+    client = app.test_client()
+    admin = _login(client, "daniel", "secret")
+
+    short = client.post(
+        "/admin/users",
+        json={"username": "kurz", "password": "x", "role": "user"},
+        headers=_auth(admin),
+    )
+    assert short.status_code == 400
+    assert "password must be at least" in short.get_json()["error"]
+
+    bad_role = client.post(
+        "/admin/users",
+        json={"username": "rollig", "password": "langespasswort", "role": "root"},
+        headers=_auth(admin),
+    )
+    assert bad_role.status_code == 400
+    assert bad_role.get_json()["error"] == "role must be one of: admin, user"
+
+
 def test_user_role_cannot_manage_users():
     _reset_users()
     client = app.test_client()
