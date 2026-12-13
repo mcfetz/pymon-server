@@ -15,6 +15,8 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from werkzeug.utils import secure_filename
+
 # Absolute path to the directory containing this file (pymon-server/)
 _SERVER_ROOT = os.path.dirname(os.path.abspath(__file__))
 
@@ -58,13 +60,18 @@ def safe_plugin_path(name: object) -> str | None:
     """Pfad zu <PLUGINS_DIR>/<name>.py — oder None, wenn der Name unzulaessig ist.
 
     Der Name muss ein reiner Bezeichner sein (Buchstaben, Ziffern, _ und -).
-    Zusaetzlich wird geprueft, dass der aufgeloeste Pfad direkt im
-    Plugin-Verzeichnis liegt — Guertel und Hosentraeger.
+    Zusaetzlich laeuft er durch werkzeug.utils.secure_filename — das ist ein von
+    CodeQL erkanntes Sanitizing fuer py/path-injection, die Whitelist darueber ist
+    die eigentliche Absicherung. Zuletzt muss der aufgeloeste Pfad direkt im
+    Plugin-Verzeichnis liegen.
     """
     if not isinstance(name, str) or not _PLUGIN_NAME_RE.fullmatch(name):
         return None
+    cleaned = secure_filename(name)
+    if not cleaned or cleaned != name:
+        return None
     base = os.path.realpath(PLUGINS_DIR)
-    candidate = os.path.realpath(os.path.join(base, f"{name}.py"))
+    candidate = os.path.realpath(os.path.join(base, f"{cleaned}.py"))
     if os.path.dirname(candidate) != base:
         return None
     return candidate
