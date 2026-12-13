@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     import rules
 
 from core import logger
-from config import CONF_DIR, PLUGINS_DIR
+from config import CONF_DIR, safe_plugin_path
 from services.web_push import send_push_notification
 
 # Frontend base URL for direct alarm links — set via PYMON_FRONTEND_URL env var
@@ -134,7 +134,9 @@ def _get_plugin_title(pluginid: str) -> str:
     if pluginid == "agent":
         return "Agent status"
 
-    plugin_path = os.path.join(PLUGINS_DIR, f"{pluginid}.py")
+    plugin_path = safe_plugin_path(pluginid)
+    if plugin_path is None:
+        return pluginid
     try:
         with open(plugin_path, encoding="utf-8") as f:
             tree = ast.parse(f.read())

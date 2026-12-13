@@ -51,7 +51,10 @@ def _load_secret() -> str:
         import secrets as _secrets
         secret = _secrets.token_hex(32)
         os.makedirs(os.path.dirname(SECRET_FILE), exist_ok=True)
-        with open(SECRET_FILE, "w") as f:
+        # Nur fuer den Eigentuemer lesbar anlegen: mit dem Default-umask (022) waere
+        # die Datei sonst weltlesbar (CodeQL py/clear-text-storage-sensitive-data).
+        fd = os.open(SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
             f.write(secret)
         logger.info("Generated new JWT secret at %s", SECRET_FILE)
         return secret

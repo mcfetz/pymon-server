@@ -19,7 +19,7 @@ from auth import require_admin, require_agent_apikey, require_frontend_user
 from audit import audit_config, record_audit
 import cron_scheduler
 from core import app, logger, SessionLocal, DB_WRITE_LOCK
-from config import CONF_DIR, PLUGINS_DIR, DB_PATH, IS_POSTGRES
+from config import CONF_DIR, PLUGINS_DIR, DB_PATH, IS_POSTGRES, safe_plugin_path
 from db_models import Alarm, MetricLastSeen, MetricNote, Metrics
 
 CONF_DIR    = CONF_DIR   # re-export for local use (keeps existing references)
@@ -31,7 +31,7 @@ PLUGIN_DIR     = PLUGINS_DIR
 BLACKOUTS_JSON = os.path.join(CONF_DIR, "blackouts.json")
 VARIABLES_JSON = os.path.join(CONF_DIR, "variables.json")
 
-_SAFE_NAME_RE = re.compile(r'^[a-zA-Z0-9_-]{1,64}$')
+# Die Namens-Whitelist fuer Plugin-Pfade liegt jetzt in config.safe_plugin_path().
 
 # ── Per-file threading locks (prevent read-modify-write races) ──
 _config_lock = threading.Lock()
@@ -79,12 +79,8 @@ def _atomic_write_json(path: str, data: dict) -> None:
 
 def _safe_plugin_path(name: str) -> pathlib.Path | None:
     """Return resolved plugin path only if it stays within PLUGIN_DIR, else None."""
-    if not _SAFE_NAME_RE.match(name):
-        return None
-    resolved = (pathlib.Path(PLUGIN_DIR) / f"{name}.py").resolve()
-    if not str(resolved).startswith(str(pathlib.Path(PLUGIN_DIR).resolve())):
-        return None
-    return resolved
+    resolved = safe_plugin_path(name)
+    return pathlib.Path(resolved) if resolved else None
 
 
 def _validate_ntfy_url(url: str) -> bool:
@@ -127,8 +123,8 @@ DEFAULT_SCHEMA = {
 def _get_plugin_schema(name: str) -> dict | None:
     """Read __schema__ from a plugin file using AST (no execution)."""
     import ast
-    fpath = os.path.join(PLUGIN_DIR, f"{name}.py")
-    if not os.path.exists(fpath):
+    fpath = _safe_plugin_path(name)
+    if fpath is None or not fpath.exists():
         return None
     try:
         with open(fpath, encoding="utf-8") as f:

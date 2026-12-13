@@ -4,7 +4,7 @@ from flask import jsonify, request
 
 from audit import record_audit
 from auth import require_admin, require_agent_apikey
-from core import app
+from core import app, logger
 from users import (
     LastAdminError,
     UserError,
@@ -26,7 +26,13 @@ def _error(exc):
         return jsonify({"error": "user already exists"}), 409
     if isinstance(exc, LastAdminError):
         return jsonify({"error": str(exc)}), 409
-    return jsonify({"error": str(exc)}), 400
+    if isinstance(exc, UserError):
+        # Kontrollierte Validierungsmeldung aus der User-Schicht - gewollt sichtbar.
+        return jsonify({"error": str(exc)}), 400
+    # Alles andere ist unerwartet: Details gehoeren ins Server-Log, nicht in die
+    # Antwort (CodeQL py/stack-trace-exposure).
+    logger.exception("Unerwarteter Fehler in der Benutzerverwaltung")
+    return jsonify({"error": "internal error"}), 400
 
 
 @app.route("/admin/users", methods=["GET"])

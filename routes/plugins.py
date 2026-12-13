@@ -5,7 +5,7 @@ import os
 import hashlib
 
 from auth import require_agent_apikey
-from config import CONF_DIR, PLUGINS_DIR
+from config import CONF_DIR, safe_plugin_path
 
 
 def _disabled_plugins() -> set[str]:
@@ -148,8 +148,10 @@ def get_plugin(name):
     if name not in assigned_plugins:
         return jsonify({"error": f"Plugin '{name}' not assigned to agent {request.agentid}"}), 404
 
-    # Build the path to the Python script file in the 'plugins' folder
-    plugin_path = os.path.join(PLUGINS_DIR, f"{name}.py")
+    # Pfad nur ueber die Whitelist aus config.safe_plugin_path (kein Pfad-Ausbruch).
+    plugin_path = safe_plugin_path(name)
+    if plugin_path is None:
+        return jsonify({"error": "invalid plugin name"}), 400
 
     # Check if the file exists and is readable
     if not os.path.exists(plugin_path):
@@ -158,8 +160,9 @@ def get_plugin(name):
     try:
         with open(plugin_path, encoding="utf-8") as f:
             content = f.read()
-    except Exception as e:
-        return jsonify({"error": f"Fehler beim Lesen des Plugins: {e!s}"}), 500
+    except Exception:
+        logger.exception("Plugin '%s' konnte nicht gelesen werden", name)
+        return jsonify({"error": "plugin could not be read"}), 500
 
     # Return the content as plain text
     return content, 200, {"Content-Type": "text/plain; charset=utf-8"}
@@ -195,7 +198,9 @@ def get_plugin_version(name):
       404:
         description: Plugin not found
     """
-    plugin_path = os.path.join(PLUGINS_DIR, f"{name}.py")
+    plugin_path = safe_plugin_path(name)
+    if plugin_path is None:
+        return jsonify({"error": "invalid plugin name"}), 400
     if not os.path.exists(plugin_path):
         return jsonify({"error": "Plugin not found"}), 404
     try:
@@ -203,8 +208,9 @@ def get_plugin_version(name):
             content = f.read()
         h = hashlib.sha256(content).hexdigest()
         return jsonify({"name": name, "hash": h}), 200
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    except Exception:
+        logger.exception("Plugin-Version fuer '%s' nicht lesbar", name)
+        return jsonify({"error": "plugin version unavailable"}), 500
 
 
 @app.route("/plugins/<name>/config", methods=["GET"])

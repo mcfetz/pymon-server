@@ -686,7 +686,7 @@ def collect_metrics():
             logger.error("Error while storing metrics or evaluating rules: %s", e)
             logger.error("Failed payload detail: agent=%s plugin=%s metrics_count=%d", agentid_payload, pluginid, len(db_metrics))
             logger.error("Traceback:", exc_info=True)
-            return jsonify({"status": "error", "message": str(e)}), 500
+            return jsonify({"status": "error", "message": "internal error"}), 500
 
         for action in post_commit_actions:
             try:

@@ -44,6 +44,9 @@ def check_certificate(url: str, timeout: int) -> tuple[str, float | None]:
         return url, None
 
     context = ssl.create_default_context()
+    # Mindestversion explizit setzen - je nach OpenSSL-Build laesst
+    # create_default_context() sonst TLSv1/TLSv1_1 zu (CodeQL py/insecure-protocol).
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
         with socket.create_connection((hostname, port), timeout=timeout) as sock:
             with context.wrap_socket(sock, server_hostname=hostname) as ssock:
