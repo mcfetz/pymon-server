@@ -11,6 +11,7 @@ nothing changes for existing setups.
 """
 
 import os
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -44,6 +45,29 @@ MIGRATE_SQLITE_TO_PSQL = os.environ.get("PYMON_MIGRATE_SQLITE_TO_PSQL", "").stri
 PLUGINS_DIR = os.path.abspath(
     os.environ.get("PYMON_PLUGINS_DIR", os.path.join(_SERVER_ROOT, "plugins"))
 )
+
+# ── Plugin-Dateizugriff ───────────────────────────────────────────────────
+# Plugin-Namen kommen aus URLs (/plugins/<name>) und aus Metrik-/Regeldaten. Ohne
+# Whitelist waere "../../etc/passwd" ein Pfad-Ausbruch. Deshalb an EINER Stelle
+# kapseln und von allen Aufrufern benutzen (routes/plugins.py, notifications.py,
+# routes/admin.py) statt den Pfad jeweils selbst zusammenzusetzen.
+_PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def safe_plugin_path(name: object) -> str | None:
+    """Pfad zu <PLUGINS_DIR>/<name>.py — oder None, wenn der Name unzulaessig ist.
+
+    Der Name muss ein reiner Bezeichner sein (Buchstaben, Ziffern, _ und -).
+    Zusaetzlich wird geprueft, dass der aufgeloeste Pfad direkt im
+    Plugin-Verzeichnis liegt — Guertel und Hosentraeger.
+    """
+    if not isinstance(name, str) or not _PLUGIN_NAME_RE.fullmatch(name):
+        return None
+    base = os.path.realpath(PLUGINS_DIR)
+    candidate = os.path.realpath(os.path.join(base, f"{name}.py"))
+    if os.path.dirname(candidate) != base:
+        return None
+    return candidate
 
 # ── Local timezone ────────────────────────────────────────────────────────
 # Cron schedules and the daily cleanup time are interpreted in this
