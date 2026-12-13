@@ -24,7 +24,7 @@ import routes.plugins  # noqa: E402,F401
 
 
 def test_accepts_plain_names():
-    for name in ("cpu", "docker_host", "ucg-eth4", "a", "a" * 64, "0abc"):
+    for name in ("cpu", "docker_host", "ucg-eth4", "a", "a" * 64, "0abc", "Docker-Host_1"):
         assert safe_plugin_path(name) is not None, name
 
 
