@@ -25,10 +25,10 @@ def _error(exc):
     if isinstance(exc, UserExists):
         return jsonify({"error": "user already exists"}), 409
     if isinstance(exc, LastAdminError):
-        return jsonify({"error": str(exc)}), 409
+        return jsonify({"error": exc.public_message}), 409
     if isinstance(exc, UserError):
         # Kontrollierte Validierungsmeldung aus der User-Schicht - gewollt sichtbar.
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"error": exc.public_message}), 400
     # Alles andere ist unerwartet: Details gehoeren ins Server-Log, nicht in die
     # Antwort (CodeQL py/stack-trace-exposure).
     logger.exception("Unerwarteter Fehler in der Benutzerverwaltung")

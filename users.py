@@ -26,7 +26,16 @@ _lock = threading.RLock()
 
 
 class UserError(Exception):
-    """Base class for user-store validation errors."""
+    """Base class for user-store validation errors.
+
+    ``public_message`` ist die fuer den Client bestimmte Meldung und wird bewusst
+    getrennt vom Exception-Text gefuehrt: unerwartete Fehler sollen nicht ueber
+    denselben Pfad nach aussen gelangen (CodeQL py/stack-trace-exposure).
+    """
+
+    def __init__(self, message: str = "invalid user data") -> None:
+        super().__init__(message)
+        self.public_message = message
 
 
 class UserNotFound(UserError):
