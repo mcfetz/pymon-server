@@ -19,6 +19,23 @@ jobs:
           echo "${{ secrets.REGISTRY_TOKEN }}" \
             | docker login "${{ env.REGISTRY }}" -u "${{ github.actor }}" --password-stdin
 
+      # Der Build zieht das Basis-Image (python:3.12-slim) von Docker Hub. Anonym gilt dort ein
+      # Kontingent von 100 Pullen je 6 h und IP-Adresse — alle drei Nodes teilen sich eine IP,
+      # ein erschoepftes Kontingent laesst den Build nach zwei Sekunden mit "429 Too Many Requests"
+      # scheitern. Mit Konto gilt das Kontingent pro Konto (Docker Personal: 200/6 h).
+      # Ohne hinterlegte Secrets laeuft der Build unveraendert anonym.
+      - name: Docker-Hub-Login
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USER }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DH_USER}" ] || [ -z "${DH_TOKEN}" ]; then
+            echo "Keine Docker-Hub-Credentials hinterlegt — Build laeuft anonym."
+            exit 0
+          fi
+          echo "${DH_TOKEN}" | docker login docker.io -u "${DH_USER}" --password-stdin
+
       # Bewusst amd64-only: pymon-server und pymon-web laufen ausschliesslich im Swarm auf den
       # amd64-Knoten. Das frueher mitgebaute arm64-Image brauchte QEMU auf dem Runner; der
       # arm64-Verbraucher ist pymon-agent, und der bleibt vorerst auf ghcr.
@@ -45,4 +62,6 @@ jobs:
 
       - name: Registry-Logout
         if: always()
-        run: docker logout "${{ env.REGISTRY }}" || true
+        run: |
+          docker logout "${{ env.REGISTRY }}" || true
+          docker logout docker.io || true
