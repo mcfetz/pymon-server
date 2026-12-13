@@ -420,7 +420,12 @@ def agent_download():
         return jsonify({"error": "agent.py not found"}), 404
     with open(AGENT_FILE, encoding="utf-8") as f:
         content = f.read()
-    return content, 200, {"Content-Type": "text/plain"}
+    # charset MUSS deklariert sein: ohne Angabe dekodiert `requests` einen text/*-Body nach
+    # RFC 2616 als ISO-8859-1. Aus einem Em-Dash (3 Bytes UTF-8) werden dann 6 Bytes Mojibake,
+    # der Agent schreibt das als UTF-8 zurueck, sein Hash passt nie zum /agent/version-Hash —
+    # und er laedt sich in einer Endlosschleife immer wieder neu (13.12.2026: 11 Agenten,
+    # ~2s Intervall, pymon-server bei 46 % CPU). Siehe auch die Byte-Rueckgabe in agent.py.
+    return content, 200, {"Content-Type": "text/plain; charset=utf-8"}
 
 
 @app.route("/agent/install.sh", methods=["GET"])

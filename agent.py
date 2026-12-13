@@ -624,14 +624,18 @@ def self_update():
             timeout=30,
         )
         resp.raise_for_status()
-        new_code = resp.text
+        # Bytes statt Text: der Endpunkt liefert text/plain ohne charset, `resp.text` wuerde
+        # nach RFC 2616 als ISO-8859-1 dekodieren. Nicht-ASCII-Zeichen im Skript wuerden dabei
+        # zu Mojibake und der geschriebene Hash nie zum angebotenen Hash passen — der Agent
+        # laedt sich dann endlos selbst neu. Byte-genau ist die einzige sichere Uebertragung.
+        new_code = resp.content
     except Exception as e:
         logging.error("Failed to download new agent version: %s", e)
         return
 
     backup = __file__ + ".bak"
     try:
-        with open(backup, "w", encoding="utf-8") as f:
+        with open(backup, "wb") as f:
             f.write(new_code)
         os.replace(backup, __file__)
         logging.info("Agent updated. Restarting...")
