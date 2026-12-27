@@ -57,12 +57,19 @@ def _add(session, metric, value, ts, agentid="a1", pluginid="p1"):
     session.commit()
 
 
-def _run(session, metric, rule, window, sleep, now):
-    from sqlalchemy import and_
-
+def _run(session, metric, rule, window, sleep, now, max_gap=None):
     base = (Metrics.agentid == "a1", Metrics.pluginid == "p1", Metrics.metric == metric)
     return _count_ratio_violations(
-        session, base, rule, "a1", window, sleep, now, pluginid="p1", metric=metric
+        session,
+        base,
+        rule,
+        "a1",
+        window,
+        sleep,
+        now,
+        pluginid="p1",
+        metric=metric,
+        max_gap_seconds=max_gap,
     )
 
 
@@ -159,6 +166,21 @@ def main():
     _add(s, m, 8.4, base + timedelta(seconds=565))
     v, _ = _run(s, m, rule, window, 60.0, base + timedelta(seconds=569))
     check("silent plugin across the gap keeps the window collapsed", v, 1)
+
+    # ---- Mapped a gap wider than the discard heartbeat: the metric was absent --
+    # vigsesup case (2026-12-02/22): the rate metric is emitted only while the
+    # counter grows. After two hours of silence it returns with 0 - the old
+    # 56.2 row must not be stretched across the gap and keep the alarm open.
+    s = _fresh_session()
+    t_back = base + timedelta(seconds=8157)
+    _add(s, m, 56.2, base)                                 # old violating row
+    _add(s, m, 0, t_back)                                  # back, healthy
+    _add(s, "vigor_dsl_line_uptime_seconds", 100, base + timedelta(seconds=60))
+    rule_gt = _Rule(condition="gt", threshold=0.0)
+    v, val = _run(s, m, rule_gt, window, 60.0, t_back + timedelta(seconds=13),
+                  max_gap=60 * 60 + 120)
+    check("gap beyond the discard heartbeat is not covered", v, 0)
+    check("no offending value reported for the heartbeat gap", val, None)
 
     # ---- Rule boundary is respected (15 >= 10 is not a violation) ----
     s = _fresh_session()

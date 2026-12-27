@@ -318,6 +318,32 @@ def _get_plugin_sleep(agentid: str, pluginid: str) -> float:
         return 0.0
 
 
+def _get_plugin_heartbeat(agentid: str, pluginid: str) -> float:
+    """Return the plugin's discard heartbeat interval in minutes. 0 if unset.
+
+    With ``discard_with_heartbeat`` an unchanged value is still stored once per
+    heartbeat interval. A gap longer than that therefore proves the metric was
+    not being emitted at all (a plugin that only emits on change, or an
+    outage) - the older value must not be stretched across it.
+    """
+    try:
+        agents_file = os.path.join(CONF_DIR, "agents.json")
+        with open(agents_file, encoding="utf-8") as f:
+            cfg = json.load(f)
+        plugin = (
+            cfg.get("agents", {})
+            .get(agentid, {})
+            .get("plugins", {})
+            .get(pluginid, {})
+        )
+        if not plugin.get("discard_with_heartbeat"):
+            return 0.0
+        return float(plugin.get("heartbeat") or 0.0)
+    except Exception as e:
+        logger.warning("cannot resolve heartbeat for agent '%s' plugin '%s': %s", agentid, pluginid, e)
+        return 0.0
+
+
 def _plugin_emitted_in_gap(
     session: Session,
     agentid: str,
@@ -367,6 +393,7 @@ def _count_ratio_violations(
     now: datetime,
     pluginid: str | None = None,
     metric: str | None = None,
+    max_gap_seconds: float | None = None,
 ) -> tuple[int, float | None]:
     """Count violations across the last ``window`` polls.
 
@@ -413,8 +440,14 @@ def _count_ratio_violations(
         if index > 0 and delta > window_span:
             # A gap wider than the window only carries the older value when the
             # plugin kept emitting during it (unchanged values are discarded, so
-            # the value persisted). If the plugin was silent - outage, DSL
-            # retrain - the old row must not be smeared over the window.
+            # the value persisted). Two proofs are needed:
+            #   * the gap does not exceed the discard heartbeat - longer than
+            #     that the value would have been stored, so the metric itself
+            #     was absent (emit-on-change plugins like vigor rate_perhour);
+            #   * the plugin wrote other metrics inside the gap, so it was not
+            #     silent (outage, DSL retrain - the 2026-10-04 incident).
+            if max_gap_seconds is not None and delta > max_gap_seconds:
+                break
             if not _plugin_emitted_in_gap(
                 session, agentid, pluginid, metric, ts, prev_ts
             ):
@@ -730,7 +763,14 @@ def evaluate_single_rule(
         if sleep_seconds > 0:
             # Reconstruct the polls represented by the sparse stored rows so the
             # window reflects the real poll cadence even when unchanged values
-            # are discarded.
+            # are discarded. A gap longer than the discard heartbeat plus slack
+            # proves the metric was not emitted, so it may not cover the window.
+            heartbeat_minutes = _get_plugin_heartbeat(agentid, pluginid)
+            max_gap_seconds = (
+                heartbeat_minutes * 60 + max(2 * sleep_seconds, 60.0)
+                if heartbeat_minutes > 0
+                else None
+            )
             try:
                 violations, violating_value = _count_ratio_violations(
                     session,
@@ -742,6 +782,7 @@ def evaluate_single_rule(
                     datetime.now(timezone.utc),
                     pluginid=pluginid,
                     metric=metric,
+                    max_gap_seconds=max_gap_seconds,
                 )
             except (ValueError, TypeError) as e:
                 logger.warning("rule '%s' count_ratio: cannot evaluate value: %s", rule.id, e)
