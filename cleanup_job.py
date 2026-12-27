@@ -26,6 +26,7 @@ from datetime import datetime, timedelta
 from config import CONF_DIR, IS_POSTGRES, LOCAL_TZ
 from core import DB_WRITE_LOCK, SessionLocal, logger
 from db_models import Alarm, MetricNote, Metrics
+from sqlalchemy import or_, select
 
 CLEANUP_JSON = os.path.join(CONF_DIR, "cleanup_job.json")
 CHECK_INTERVAL_SECONDS = 30
@@ -116,13 +117,21 @@ def _cleanup(retention_days: int, batch_size: int) -> tuple[int | None, int | No
     Returns (deleted_metrics, deleted_alarms) or (None, None) on failure.
     """
     cutoff = datetime.now() - timedelta(days=retention_days)
-    filters = [Metrics.timestamp < cutoff]
+    # An open alarm stays attached to its anchor metric: the nightly cleanup
+    # used to delete it together with the metric older than the retention
+    # window, wiping open alarms silently (2026-12-23: 224 alarms gone, one
+    # re-created 6 minutes later with a new id and a new notification). The
+    # anchor rows of open alarms are therefore kept out of the metric
+    # cleanup - a handful of rows - and only acknowledged alarms are removed
+    # with their metric.
+    open_anchor_ids = select(Alarm.metrics_id).where(
+        or_(Alarm.acknowledged.is_(False), Alarm.acknowledged.is_(None))
+    )
+    filters = [Metrics.timestamp < cutoff, Metrics.id.not_in(open_anchor_ids)]
     session = SessionLocal()
     deleted_metrics = 0
     deleted_alarms = 0
     try:
-        from sqlalchemy import select
-
         with _write_lock():
             metric_ids = select(Metrics.id).where(*filters)
             session.query(MetricNote).filter(
@@ -130,7 +139,10 @@ def _cleanup(retention_days: int, batch_size: int) -> tuple[int | None, int | No
             ).delete(synchronize_session=False)
             deleted_alarms = (
                 session.query(Alarm)
-                .filter(Alarm.metrics_id.in_(metric_ids))
+                .filter(
+                    Alarm.metrics_id.in_(metric_ids),
+                    Alarm.acknowledged.is_(True),
+                )
                 .delete(synchronize_session=False)
             )
             session.commit()

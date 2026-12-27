@@ -73,7 +73,7 @@ def _add_metrics(count=0, age_days=30):
         session.close()
 
 
-def _add_alarm(metrics_id):
+def _add_alarm(metrics_id, acknowledged=False):
     session = SessionLocal()
     try:
         alarm = Alarm(
@@ -83,7 +83,7 @@ def _add_alarm(metrics_id):
             metric="cpu",
             severity="warning",
             message="test alarm",
-            acknowledged=False,
+            acknowledged=acknowledged,
             metrics_id=metrics_id,
         )
         session.add(alarm)
@@ -137,8 +137,8 @@ def test_cleanup_removes_alarms_of_deleted_metrics_only():
     _reset_data()
     old = _add_metrics(count=1, age_days=30)
     recent = _add_metrics(count=1, age_days=0)
-    old_alarm = _add_alarm(old[0])
-    recent_alarm = _add_alarm(recent[0])
+    old_alarm = _add_alarm(old[0], acknowledged=True)
+    recent_alarm = _add_alarm(recent[0], acknowledged=True)
 
     _run_with(cleanup_job.DB_WRITE_LOCK, False)
 
@@ -149,6 +149,29 @@ def test_cleanup_removes_alarms_of_deleted_metrics_only():
         session.close()
     assert old_alarm not in remaining
     assert recent_alarm in remaining
+
+
+def test_cleanup_keeps_open_alarm_and_its_anchor_metric():
+    """An open alarm must survive the metric retention (2026-12-23: 224 gone)."""
+    _reset_data()
+    open_anchor = _add_metrics(count=1, age_days=30)
+    acked_anchor = _add_metrics(count=1, age_days=30)
+    open_alarm = _add_alarm(open_anchor[0], acknowledged=False)
+    acked_alarm = _add_alarm(acked_anchor[0], acknowledged=True)
+
+    deleted_metrics, deleted_alarms = _run_with(cleanup_job.DB_WRITE_LOCK, False)
+
+    session = SessionLocal()
+    try:
+        remaining_alarms = {row.id for row in session.query(Alarm.id).all()}
+        remaining_metrics = {row.id for row in session.query(Metrics.id).all()}
+    finally:
+        session.close()
+    assert open_alarm in remaining_alarms, "open alarm was deleted"
+    assert open_anchor[0] in remaining_metrics, "anchor metric of open alarm was deleted"
+    assert acked_alarm not in remaining_alarms, "acknowledged alarm survived"
+    assert deleted_metrics == 1, deleted_metrics
+    assert deleted_alarms == 1, deleted_alarms
 
 
 def test_cleanup_removes_notes_of_deleted_metrics_only():
