@@ -372,6 +372,22 @@ def test_counter_delta_and_reset():
     assert third["vigor_dsl_resync_total"] == 1
 
 
+def test_constant_counter_still_emits_zero_rate():
+    """A quiet counter must still produce a rate sample (auto_close needs one).
+
+    2026-12-02: vigsesup fired on one SES and stayed open for good - the plugin
+    emitted rate_perhour only while the counter grew, so auto_close never saw
+    another sample of that metric.
+    """
+    parsed = _sample_parsed()
+    state = vigor._fresh_state()
+    vigor.compute_poll(state, parsed, now=1000.0)
+    second = vigor.compute_poll(state, parsed, now=1060.0)
+    assert second["vigor_dsl_ses_seconds_delta_far_end"] == 0
+    assert second["vigor_dsl_ses_seconds_rate_perhour_far_end"] == 0
+    assert second["vigor_dsl_ses_seconds_rate_perhour_upstream"] == 0
+
+
 def test_schema_defaults_to_ssh():
     fields = {field["key"]: field for field in vigor.__schema__["fields"]}
     assert fields["sleep"]["default"] == 30
