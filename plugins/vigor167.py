@@ -825,10 +825,15 @@ def compute_poll(state, parsed, now=None):
             if elapsed and elapsed > 0:
                 for suffix in (direction, LEGACY_COUNTER_DIRECTIONS[direction]):
                     metrics[f"vigor_dsl_{base}_delta{suffix}"] = round(delta, 3)
-                    if delta > 0:
-                        metrics[f"vigor_dsl_{base}_rate_perhour{suffix}"] = round(
-                            delta / elapsed * 3600, 3
-                        )
+                    # Emit the rate on every poll, 0 included: a rule with
+                    # auto_close is only re-evaluated when a sample arrives, so
+                    # a metric that vanishes once the counter stops growing
+                    # leaves its alarm open forever (vigsesup, 2026-12-02).
+                    # discard_with_heartbeat keeps the storage cost at one
+                    # heartbeat row per interval.
+                    metrics[f"vigor_dsl_{base}_rate_perhour{suffix}"] = round(
+                        delta / elapsed * 3600, 3
+                    )
 
     previous_line_uptime = state.get("last_line_uptime")
     current_line_uptime = parsed.get("line_uptime_seconds")
