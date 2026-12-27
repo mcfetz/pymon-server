@@ -318,6 +318,45 @@ def _get_plugin_sleep(agentid: str, pluginid: str) -> float:
         return 0.0
 
 
+def _plugin_emitted_in_gap(
+    session: Session,
+    agentid: str,
+    pluginid: str | None,
+    metric: str | None,
+    older_ts: datetime,
+    newer_ts: datetime,
+) -> bool:
+    """True if the plugin stored any *other* metric inside the gap.
+
+    Values that do not change are discarded (``discard_with_heartbeat``), so
+    the rows of a single metric are sparse while the plugin runs fine. A gap in
+    the rows of the evaluated metric therefore means one of two things:
+
+    * the plugin kept polling and the value stayed the same (the older value
+      persisted across the gap) - it may cover the window, or
+    * the plugin stopped emitting (outage, DSL retrain) - the stale value must
+      not be smeared over the window; that fabricated an alarm on 2026-10-04.
+
+    Any row of another metric of the same plugin proves the plugin was running
+    inside the gap.
+    """
+    if not pluginid or not metric:
+        return False
+    row = (
+        session.query(Metrics.id)
+        .filter(
+            Metrics.agentid == agentid,
+            Metrics.pluginid == pluginid,
+            Metrics.metric != metric,
+            Metrics.timestamp > older_ts,
+            Metrics.timestamp < newer_ts,
+        )
+        .limit(1)
+        .first()
+    )
+    return row is not None
+
+
 def _count_ratio_violations(
     session: Session,
     base_filter,
@@ -326,6 +365,8 @@ def _count_ratio_violations(
     window: int,
     sleep_seconds: float,
     now: datetime,
+    pluginid: str | None = None,
+    metric: str | None = None,
 ) -> tuple[int, float | None]:
     """Count violations across the last ``window`` polls.
 
@@ -370,8 +411,14 @@ def _count_ratio_violations(
             continue
         delta = max(0, (prev_ts - ts).total_seconds())
         if index > 0 and delta > window_span:
-            # Too old to contribute coverage; older rows are older still.
-            break
+            # A gap wider than the window only carries the older value when the
+            # plugin kept emitting during it (unchanged values are discarded, so
+            # the value persisted). If the plugin was silent - outage, DSL
+            # retrain - the old row must not be smeared over the window.
+            if not _plugin_emitted_in_gap(
+                session, agentid, pluginid, metric, ts, prev_ts
+            ):
+                break
         if index == 0:
             covered = 1 + int(delta / sleep_seconds)
         else:
@@ -693,6 +740,8 @@ def evaluate_single_rule(
                     window,
                     sleep_seconds,
                     datetime.now(timezone.utc),
+                    pluginid=pluginid,
+                    metric=metric,
                 )
             except (ValueError, TypeError) as e:
                 logger.warning("rule '%s' count_ratio: cannot evaluate value: %s", rule.id, e)

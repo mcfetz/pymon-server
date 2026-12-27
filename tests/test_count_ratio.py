@@ -61,7 +61,9 @@ def _run(session, metric, rule, window, sleep, now):
     from sqlalchemy import and_
 
     base = (Metrics.agentid == "a1", Metrics.pluginid == "p1", Metrics.metric == metric)
-    return _count_ratio_violations(session, base, rule, "a1", window, sleep, now)
+    return _count_ratio_violations(
+        session, base, rule, "a1", window, sleep, now, pluginid="p1", metric=metric
+    )
 
 
 RESULTS = []
@@ -132,6 +134,31 @@ def main():
     _add(s, m, 15, base + timedelta(seconds=600))        # newest, healthy
     v, val = _run(s, m, rule, window, sleep, base + timedelta(seconds=615))
     check("row beyond window span contributes nothing", v, 0)
+
+    # ---- Sparse rows while the plugin keeps running (2026-11/12, vigsnrup) ----
+    # The SNR stays below the threshold; the value barely moves, so dedup
+    # discards the polls and only occasional rows are stored (heartbeat). The
+    # plugin itself keeps polling every 60 s - its other metrics prove that.
+    # Evaluation runs right after a stored row, so the gap to the previous row
+    # is wider than the window span. That used to collapse the window onto a
+    # single poll: auto_close fired although the condition never recovered.
+    s = _fresh_session()
+    t_new = base + timedelta(seconds=565)
+    _add(s, m, 8.5, base)                                  # older violating row
+    _add(s, m, 8.4, t_new)                                 # newest violating row
+    _add(s, "vigor_dsl_line_uptime_seconds", 100, base + timedelta(seconds=60))
+    _add(s, "vigor_dsl_sync_rate_kbps_downstream", 114655, t_new - timedelta(seconds=30))
+    v, val = _run(s, m, rule, window, 60.0, t_new + timedelta(seconds=4))
+    check("sparse dedup rows with live plugin still fire", v >= 4, True)
+    check("sparse dedup reports the newest offending value", val, 8.4)
+
+    # Same sparse shape, but the plugin was silent across the gap (outage):
+    # the older violating row must not cover the window.
+    s = _fresh_session()
+    _add(s, m, 8.5, base)
+    _add(s, m, 8.4, base + timedelta(seconds=565))
+    v, _ = _run(s, m, rule, window, 60.0, base + timedelta(seconds=569))
+    check("silent plugin across the gap keeps the window collapsed", v, 1)
 
     # ---- Rule boundary is respected (15 >= 10 is not a violation) ----
     s = _fresh_session()
