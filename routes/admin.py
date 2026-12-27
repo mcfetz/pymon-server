@@ -6,9 +6,12 @@ import json
 import os
 import pathlib
 import re
+import socket
 import tempfile
 import threading
+import urllib.error
 import urllib.parse
+import urllib.request
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
@@ -81,6 +84,53 @@ def _safe_plugin_path(name: str) -> pathlib.Path | None:
     """Return resolved plugin path only if it stays within PLUGIN_DIR, else None."""
     resolved = safe_plugin_path(name)
     return pathlib.Path(resolved) if resolved else None
+
+
+def _notification_test_error(exc: Exception) -> str:
+    """Klassifizierte Fehlermeldung fuer den Notification-Test.
+
+    Der Exception-Text kann Verbindungs- und Implementierungsdetails preisgeben
+    (CodeQL py/stack-trace-exposure); die Details gehen ins Server-Log, der
+    Client bekommt eine kurze, kontrollierte Einordnung.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"notification service returned HTTP {exc.code}"
+    if isinstance(exc, urllib.error.URLError):
+        return "notification service unreachable"
+    if isinstance(exc, TimeoutError):
+        return "notification service timed out"
+    return "notification test failed"
+
+
+def _ntfy_host_is_public(host: str) -> bool:
+    """True if every address the host resolves to is globally routable.
+
+    ``_validate_ntfy_url`` only sees the literal host; a hostname can still
+    resolve to a private address (DNS rebinding / internal names).
+    """
+    if not host:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            addr = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False
+        if (
+            not addr.is_global
+            or addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+        ):
+            return False
+    return True
 
 
 def _validate_ntfy_url(url: str) -> bool:
@@ -1125,7 +1175,8 @@ def admin_test_notify():
             send_email_notification(data, subject, body)
             return jsonify({"status": "test sent"})
         except Exception as e:
-            return jsonify({"error": str(e)}), 500
+            logger.exception("notification test failed")
+            return jsonify({"error": _notification_test_error(e)}), 500
 
     elif target_type == "web_push":
         from services.web_push import send_push_notification
@@ -1140,12 +1191,14 @@ def admin_test_notify():
             )
             return jsonify({"status": "test sent"})
         except Exception as e:
-            return jsonify({"error": str(e)}), 500
+            logger.exception("notification test failed")
+            return jsonify({"error": _notification_test_error(e)}), 500
 
     elif target_type == "ntfy":
         import urllib.request as _urllib_request
         ntfy_url = (data.get("ntfy_url") or "https://ntfy.sh").rstrip("/")
-        if not _validate_ntfy_url(ntfy_url):
+        ntfy_host = urllib.parse.urlparse(ntfy_url).hostname or ""
+        if not _validate_ntfy_url(ntfy_url) or not _ntfy_host_is_public(ntfy_host):
             return jsonify({"error": "invalid or disallowed ntfy_url"}), 400
         topic = data.get("ntfy_topic")
         if not topic:
@@ -1165,12 +1218,20 @@ def admin_test_notify():
         )
         if token:
             req.add_header("Authorization", f"Bearer {token}")
+        class _NoRedirect(_urllib_request.HTTPRedirectHandler):
+            """Ein Redirect koennte sonst an der Host-Pruefung vorbeifuehren."""
+
+            def redirect_request(self, *args, **kwargs):
+                return None
+
         try:
-            with _urllib_request.urlopen(req, timeout=10) as resp:
+            opener = _urllib_request.build_opener(_NoRedirect)
+            with opener.open(req, timeout=10) as resp:
                 resp.read()
             return jsonify({"status": "test sent"})
         except Exception as e:
-            return jsonify({"error": str(e)}), 500
+            logger.exception("notification test failed")
+            return jsonify({"error": _notification_test_error(e)}), 500
 
     elif target_type == "twilio_call":
         try:
@@ -1192,7 +1253,8 @@ def admin_test_notify():
             )
             return jsonify({"status": "test sent"})
         except Exception as e:
-            return jsonify({"error": str(e)}), 500
+            logger.exception("notification test failed")
+            return jsonify({"error": _notification_test_error(e)}), 500
 
     return jsonify({"error": f"unknown type: {target_type}"}), 400
 

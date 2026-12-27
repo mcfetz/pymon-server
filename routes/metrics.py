@@ -864,7 +864,8 @@ def query_metrics():
         try:
             re.compile(metric_param)
         except re.error as exc:
-            return jsonify({"error": f"invalid regular expression: {exc}"}), 400
+            logger.warning("invalid metric regex: %s", exc)
+            return jsonify({"error": "invalid regular expression"}), 400
 
     session = SessionLocal()
     try:
